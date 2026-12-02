@@ -25,7 +25,7 @@ import re
 import sqlite3
 from typing import Optional, List, Dict, Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, ValidationError
 
 from database import get_db
@@ -39,6 +39,7 @@ from routers.crm import LeadCreate, create_lead
 from routers.hr import EmployeeBody, create_employee
 from utils import _now
 import client_import_update
+import sheet_reader
 
 logger = logging.getLogger("erp.imports")
 
@@ -426,6 +427,33 @@ def import_schema(entity: str, mode: Optional[str] = None, user=Depends(require_
     check_perm(user, db, cfg["module"], "create")
     cfg = _with_dynamic_attributes(entity, cfg, db)
     return {"entity": entity, "fields": cfg["fields"]}
+
+
+@router.post("/{entity}/parse")
+async def import_parse(entity: str, file: UploadFile = File(...), user=Depends(require_auth),
+                       db: sqlite3.Connection = Depends(get_db)):
+    """Read an uploaded .xlsx / .csv into a header row and data rows.
+
+    For the phone app, which has no spreadsheet library: the web wizard reads
+    the file in the browser and never calls this. Nothing is written; the rows
+    still go through /validate and /commit like any other import."""
+    cfg = _entity_or_404(entity)
+    if not (_can(user, db, cfg["module"], "create") or _can(user, db, cfg["module"], "edit")):
+        raise HTTPException(403, "You do not have permission to import here.")
+    data = await file.read(sheet_reader.MAX_UPLOAD + 1)
+    try:
+        headers, rows = sheet_reader.read(file.filename or "", data)
+    except sheet_reader.SheetError as e:
+        raise HTTPException(400, str(e))
+    return {"headers": headers, "rows": rows}
+
+
+def _can(user, db, module, action) -> bool:
+    try:
+        check_perm(user, db, module, action)
+        return True
+    except HTTPException:
+        return False
 
 
 @router.post("/{entity}/validate")
