@@ -339,7 +339,7 @@ export const archiveSupplier   = (id)    => api.patch(`/api/suppliers/${id}/arch
 export const unarchiveSupplier = (id)    => api.patch(`/api/suppliers/${id}/unarchive`);
 
 // Bulk import wizard (clients / suppliers / inventory)
-export const getImportSchema = (entity)       => api.get(`/api/imports/${entity}/schema`);
+export const getImportSchema = (entity, mode) => api.get(`/api/imports/${entity}/schema${mode === 'update' ? '?mode=update' : ''}`);
 export const validateImport  = (entity, body) => api.post(`/api/imports/${entity}/validate`, body);
 export const commitImport    = (entity, body) => api.post(`/api/imports/${entity}/commit`, body);
 

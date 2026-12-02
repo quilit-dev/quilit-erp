@@ -15,6 +15,10 @@ re-implemented or bypassed. Each row commits independently: a row that fails is
 rolled back and reported, valid rows are kept.
 
 Supported entities: clients, suppliers, inventory.
+
+Clients also have an UPDATE mode (`mode: "update"`): a sheet of corrections
+applied to clients who already exist, matched by ID or name. It never creates
+or deletes. See client_import_update.py.
 """
 import logging
 import re
@@ -34,6 +38,7 @@ from routers.accounting import AccountCreate, create_account
 from routers.crm import LeadCreate, create_lead
 from routers.hr import EmployeeBody, create_employee
 from utils import _now
+import client_import_update
 
 logger = logging.getLogger("erp.imports")
 
@@ -247,6 +252,9 @@ ENTITIES: Dict[str, dict] = {
 class ImportPayload(BaseModel):
     rows: List[Dict[str, Any]]
     on_duplicate: Optional[str] = "skip"   # "skip" | "error"
+    # "create" adds new records (the default); "update" changes existing
+    # clients and never adds one. Only clients support "update".
+    mode: Optional[str] = "create"
 
 
 def _entity_or_404(entity: str) -> dict:
@@ -397,10 +405,24 @@ def _with_dynamic_attributes(entity: str, cfg: dict, db) -> dict:
     return merged
 
 
+UPDATABLE = {"clients"}
+
+
+def _update_mode(entity: str, mode: Optional[str]) -> bool:
+    if (mode or "create") == "create":
+        return False
+    if mode != "update" or entity not in UPDATABLE:
+        raise HTTPException(400, f"'{mode}' is not an import mode for {entity}.")
+    return True
+
+
 @router.get("/{entity}/schema")
-def import_schema(entity: str, user=Depends(require_auth),
+def import_schema(entity: str, mode: Optional[str] = None, user=Depends(require_auth),
                   db: sqlite3.Connection = Depends(get_db)):
     cfg = _entity_or_404(entity)
+    if _update_mode(entity, mode):
+        check_perm(user, db, cfg["module"], "edit")
+        return {"entity": entity, "mode": "update", "fields": client_import_update.SCHEMA}
     check_perm(user, db, cfg["module"], "create")
     cfg = _with_dynamic_attributes(entity, cfg, db)
     return {"entity": entity, "fields": cfg["fields"]}
@@ -410,6 +432,12 @@ def import_schema(entity: str, user=Depends(require_auth),
 def import_validate(entity: str, payload: ImportPayload, user=Depends(require_auth),
                     db: sqlite3.Connection = Depends(get_db)):
     """Dry run: parse + duplicate-check every row. Read-only — no writes."""
+    if _update_mode(entity, payload.mode):
+        _guard(entity, payload, user, db, action="edit")
+        planned = client_import_update.plan(db, payload.rows)
+        return {"entity": entity, "mode": "update", "total": len(payload.rows),
+                **client_import_update.counts(planned),
+                "rows": client_import_update.public(planned)}
     cfg = _guard(entity, payload, user, db)
     rows, ok, dup, bad = [], 0, 0, 0
     seen: Dict[str, int] = {}
@@ -440,6 +468,14 @@ def import_commit(entity: str, payload: ImportPayload, user=Depends(require_auth
                   db: sqlite3.Connection = Depends(get_db)):
     """Insert valid rows via the real create path. Each row is independent: a
     failed row is rolled back and reported; valid rows are committed."""
+    if _update_mode(entity, payload.mode):
+        _guard(entity, payload, user, db, action="edit")
+        res = client_import_update.apply(db, user, payload.rows)
+        from audit_log import log_action
+        log_action(db, user, "import", entity, None, f"Bulk update — {entity}",
+                   {k: res[k] for k in ("updated", "unchanged", "not_found", "failed")})
+        db.commit()
+        return {"entity": entity, "mode": "update", **res}
     cfg = _guard(entity, payload, user, db)
     created = skipped = failed = 0
     details, seen = [], {}

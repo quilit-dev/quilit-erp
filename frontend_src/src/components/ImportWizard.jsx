@@ -11,6 +11,7 @@ const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const STATUS_COLORS = {
   ok: 'green', created: 'green', duplicate: 'yellow',
   skipped: 'yellow', error: 'red', failed: 'red',
+  update: 'green', updated: 'green', unchanged: 'gray', not_found: 'yellow',
 };
 
 function Badge({ status, label }) {
@@ -21,7 +22,12 @@ function Badge({ status, label }) {
 // Reusable CSV/Excel import dialog. `entity` ∈ clients | suppliers | inventory.
 // `onDone` is called after a commit that created at least one record so the
 // parent list can reload.
-export default function ImportWizard({ entity, title, onClose, onDone }) {
+//
+// `canUpdate` offers a second mode: a sheet of corrections applied to records
+// that already exist (matched by ID or name), never adding or deleting any.
+// The server decides every match and shows each change before it is made;
+// see backend/client_import_update.py.
+export default function ImportWizard({ entity, title, onClose, onDone, canUpdate = false }) {
   const { t } = useLocale();
   const [fields, setFields]   = useState(null);   // schema fields
   const [step, setStep]       = useState('upload');
@@ -30,15 +36,18 @@ export default function ImportWizard({ entity, title, onClose, onDone }) {
   const [rawRows, setRawRows] = useState([]);     // array of arrays
   const [mapping, setMapping] = useState({});     // fieldKey -> header index ('' = ignore)
   const [onDup, setOnDup]     = useState('skip');
+  const [mode, setMode]       = useState('create');   // 'create' | 'update'
+  const updating = mode === 'update';
   const [busy, setBusy]       = useState(false);
   const [preview, setPreview] = useState(null);
   const [result, setResult]   = useState(null);
 
   useEffect(() => {
-    getImportSchema(entity)
+    setFields(null);
+    getImportSchema(entity, mode)
       .then(s => setFields(s.fields))
       .catch(e => { toast(e.message || 'Failed to load schema', 'red'); onClose(); });
-  }, [entity]);
+  }, [entity, mode]);
 
   // Build the mapped row objects from the chosen column mapping.
   const mappedRows = useMemo(() => {
@@ -82,17 +91,20 @@ export default function ImportWizard({ entity, title, onClose, onDone }) {
     const ws = XLSX.utils.aoa_to_sheet([fields.map(f => f.label)]);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Template');
-    XLSX.writeFile(wb, `${entity}-import-template.xlsx`);
+    XLSX.writeFile(wb, `${entity}-${updating ? 'update' : 'import'}-template.xlsx`);
   }
 
-  const requiredMapped = useMemo(
-    () => !fields ? false : fields.filter(f => f.required).every(f => mapping[f.key] !== '' && mapping[f.key] != null),
-    [fields, mapping]);
+  const isMapped = k => mapping[k] !== '' && mapping[k] != null;
+  // An update finds each client by its ID or, failing that, its name, so one
+  // of the two has to be mapped.
+  const requiredMapped = !fields ? false
+    : updating ? (isMapped('id') || isMapped('name'))
+    : fields.filter(f => f.required).every(f => isMapped(f.key));
 
   async function runValidate() {
     setBusy(true);
     try {
-      const r = await validateImport(entity, { rows: mappedRows, on_duplicate: onDup });
+      const r = await validateImport(entity, { rows: mappedRows, on_duplicate: onDup, mode });
       setPreview(r); setStep('preview');
     } catch (e) { toast(e.message || 'Validation failed', 'red'); }
     finally { setBusy(false); }
@@ -101,9 +113,9 @@ export default function ImportWizard({ entity, title, onClose, onDone }) {
   async function runCommit() {
     setBusy(true);
     try {
-      const r = await commitImport(entity, { rows: mappedRows, on_duplicate: onDup });
+      const r = await commitImport(entity, { rows: mappedRows, on_duplicate: onDup, mode });
       setResult(r); setStep('done');
-      if (r.created > 0 && onDone) onDone();
+      if ((r.created > 0 || r.updated > 0) && onDone) onDone();
     } catch (e) { toast(e.message || 'Import failed', 'red'); }
     finally { setBusy(false); }
   }
@@ -141,6 +153,29 @@ export default function ImportWizard({ entity, title, onClose, onDone }) {
             {/* ── Step 1: upload ── */}
             {step === 'upload' && (
               <div>
+                {canUpdate && (
+                  <div role="radiogroup" aria-label={t('imports.modeLabel')}
+                       style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10, marginBottom: 16 }}>
+                    {['create', 'update'].map(m => (
+                      <label key={m} className={`import-mode${mode === m ? ' active' : ''}`}
+                        style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: '12px 14px', cursor: 'pointer',
+                                 borderRadius: 10, border: `1px solid ${mode === m ? 'var(--accent)' : 'var(--border)'}`,
+                                 background: mode === m ? 'var(--surface-2)' : 'transparent' }}>
+                        <input type="radio" name="import-mode" value={m} checked={mode === m}
+                          onChange={() => setMode(m)} style={{ marginTop: 3 }} />
+                        <span>
+                          <span style={{ display: 'block', fontWeight: 600, fontSize: 13.5 }}>{t(`imports.mode_${m}`)}</span>
+                          <span style={{ display: 'block', fontSize: 12, color: 'var(--text-3)', marginTop: 2 }}>{t(`imports.mode_${m}_hint`)}</span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+                {updating && (
+                  <div className="alert alert-blue" role="note" style={{ fontSize: 12.5, marginBottom: 14 }}>
+                    {t('imports.updateHow')}
+                  </div>
+                )}
                 <p style={{ fontSize: 13, color: 'var(--text-2)', marginBottom: 14 }}>{t('imports.fileHint')}</p>
                 <input type="file" accept=".csv,.xlsx,.xls" className="form-control" onChange={handleFile} />
                 <div style={{ marginTop: 16 }}>
@@ -156,7 +191,9 @@ export default function ImportWizard({ entity, title, onClose, onDone }) {
                 <p style={{ fontSize: 13, color: 'var(--text-2)', marginBottom: 4 }}>
                   <strong>{fileName}</strong> — {t('imports.parsedRows', { count: rawRows.length })}
                 </p>
-                <p style={{ fontSize: 12, color: 'var(--text-3)', marginBottom: 14 }}>{t('imports.mapHint')}</p>
+                <p style={{ fontSize: 12, color: 'var(--text-3)', marginBottom: 14 }}>
+                  {updating ? t('imports.mapHintUpdate') : t('imports.mapHint')}
+                </p>
                 <div className="table-wrap" style={{ maxHeight: 320, overflow: 'auto' }}>
                   <table>
                     <thead><tr>
@@ -183,8 +220,11 @@ export default function ImportWizard({ entity, title, onClose, onDone }) {
                   </table>
                 </div>
                 {!requiredMapped && (
-                  <p style={{ fontSize: 12, color: 'var(--red)', marginTop: 8 }}>{t('imports.mapRequired')}</p>
+                  <p style={{ fontSize: 12, color: 'var(--red)', marginTop: 8 }}>
+                    {updating ? t('imports.mapRequiredUpdate') : t('imports.mapRequired')}
+                  </p>
                 )}
+                {!updating && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 14 }}>
                   <label style={{ fontSize: 13, color: 'var(--text-2)' }}>{t('imports.onDuplicate')}</label>
                   <SearchSelect
@@ -194,11 +234,23 @@ export default function ImportWizard({ entity, title, onClose, onDone }) {
                     onChange={v => setOnDup(v)}
                     options={[{ value: 'skip', label: t('imports.dupSkip') }, { value: 'error', label: t('imports.dupError') }]} />
                 </div>
+                )}
               </div>
             )}
 
             {/* ── Step 3: preview ── */}
-            {step === 'preview' && preview && (
+            {step === 'preview' && preview && updating && (
+              <div>
+                <div style={{ display: 'flex', gap: 14, marginBottom: 12, fontSize: 13, flexWrap: 'wrap' }}>
+                  <span style={{ color: 'var(--green)' }}>● {preview.update} {t('imports.willUpdate')}</span>
+                  <span style={{ color: 'var(--text-3)' }}>● {preview.unchanged} {t('imports.unchanged')}</span>
+                  <span style={{ color: 'var(--yellow)' }}>● {preview.not_found} {t('imports.not_found')}</span>
+                  <span style={{ color: 'var(--red)' }}>● {preview.error} {t('imports.error')}</span>
+                </div>
+                <PreviewTable rows={preview.rows} t={t} />
+              </div>
+            )}
+            {step === 'preview' && preview && !updating && (
               <div>
                 <div style={{ display: 'flex', gap: 14, marginBottom: 12, fontSize: 13, flexWrap: 'wrap' }}>
                   <span style={{ color: 'var(--green)' }}>● {preview.ok} {t('imports.ok')}</span>
@@ -213,7 +265,10 @@ export default function ImportWizard({ entity, title, onClose, onDone }) {
             {step === 'done' && result && (
               <div>
                 <p style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
-                  ✅ {t('imports.resultSummary', { created: result.created, skipped: result.skipped, failed: result.failed })}
+                  ✅ {updating
+                    ? t('imports.updateSummary', { updated: result.updated, unchanged: result.unchanged,
+                                                   notFound: result.not_found, failed: result.failed })
+                    : t('imports.resultSummary', { created: result.created, skipped: result.skipped, failed: result.failed })}
                 </p>
                 {result.failed > 0 && (
                   <PreviewTable rows={result.rows.filter(r => r.status === 'failed')} t={t} />
@@ -236,9 +291,15 @@ export default function ImportWizard({ entity, title, onClose, onDone }) {
         {step === 'preview' && (
           <>
             <button className="btn btn-secondary" onClick={() => setStep('map')}>{t('imports.back')}</button>
-            <button className="btn btn-primary" disabled={busy || !preview?.ok} onClick={runCommit}>
-              {busy ? t('imports.importing') : t('imports.runImport', { count: preview?.ok || 0 })}
-            </button>
+            {updating ? (
+              <button className="btn btn-primary" disabled={busy || !preview?.update} onClick={runCommit}>
+                {busy ? t('imports.updating') : t('imports.runUpdate', { count: preview?.update || 0 })}
+              </button>
+            ) : (
+              <button className="btn btn-primary" disabled={busy || !preview?.ok} onClick={runCommit}>
+                {busy ? t('imports.importing') : t('imports.runImport', { count: preview?.ok || 0 })}
+              </button>
+            )}
           </>
         )}
       </div>
@@ -270,7 +331,16 @@ function PreviewTable({ rows, t }) {
               <td className="text-mono">{r.index + 1}</td>
               <td><Badge status={r.status} label={t('imports.' + r.status)} /></td>
               <td style={{ fontSize: 12, color: r.errors ? 'var(--red)' : 'var(--text-2)' }}>
-                {r.errors ? r.errors.join('; ') : (r.note || _label(r.preview))}
+                {r.client_name && <div style={{ fontWeight: 600, color: 'var(--text)' }}>{r.client_name}</div>}
+                {r.errors ? r.errors.join('; ') : (r.note || (r.changes ? null : _label(r.preview)))}
+                {/* An update shows exactly what it will change, old value to new. */}
+                {r.changes?.map(ch => (
+                  <div key={ch.field} className="import-change">
+                    <span style={{ color: 'var(--text-3)' }}>{ch.label}: </span>
+                    <span style={{ textDecoration: ch.old ? 'line-through' : 'none', color: 'var(--text-3)' }}>{ch.old || '—'}</span>
+                    {' → '}<strong>{ch.new}</strong>
+                  </div>
+                ))}
               </td>
             </tr>
           ))}

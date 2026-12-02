@@ -12,6 +12,7 @@ import {
 import { CURRENCIES } from './settings/ui';
 import { useLocale } from '../hooks/useLocale.jsx';
 import ImportWizard from '../components/ImportWizard';
+import { usePermissions } from '../hooks/usePermissions';
 import SearchSelect from '../components/SearchSelect.jsx';
 
 const EMPTY = {
@@ -48,6 +49,7 @@ export default function Clients() {
   const [restoreId, setRestoreId] = useState(null);
   const [saving,   setSaving]   = useState(false);
   const { t } = useLocale();
+  const { can } = usePermissions();
 
 
   function openCreate()  { setForm(EMPTY); setEditId(null); setModal('form'); }
@@ -151,8 +153,10 @@ export default function Clients() {
       ...(showArchived ? { archived: 'only' } : {}),
       ...(search.trim() ? { search: search.trim() } : {}),
     });
+    // ID first: a sheet exported here, corrected and imported back in
+    // "Update existing clients" mode finds each client by it.
     return (Array.isArray(all) ? all : all.items || []).map(c => ({
-      Name: c.name, Company: c.company || '', Type: c.type,
+      ID: c.id, Name: c.name, Company: c.company || '', Type: c.type,
       Phone: c.phone || '', Email: c.email || '', Address: c.address || '',
       Created: fmtDate(c.created_at),
     }));
@@ -176,7 +180,7 @@ export default function Clients() {
 
       {importing && (
         <ImportWizard entity="clients" title={`${t('imports.importBtn')} — ${t('clients.title')}`}
-          onClose={() => setImporting(false)} onDone={reload} />
+          onClose={() => setImporting(false)} onDone={reload} canUpdate={can('clients', 'edit')} />
       )}
 
       <div className="card">
