@@ -2373,6 +2373,8 @@ const en = {
     noteOptional: 'Note (optional)',
     notePlaceholder: 'Reference, memo…',
     dueDateLabel: 'Due Date',
+    invoiceDateLabel: 'Invoice Date',
+    invoiceDateMoves: 'Changing the date moves this invoice to {{date}} in the books and in every report. A locked month cannot be moved into or out of.',
     clientLabel: 'Client',
     projectLabel: 'Project',
     notesLabel: 'Notes',

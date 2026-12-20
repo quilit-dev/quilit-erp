@@ -84,7 +84,13 @@ function usePromoPreview(items, enabled) {
 // `discount_auto` stays true until a person edits the field.
 const EMPTY_ITEM = { name: '', quantity: 1, unit_price: 0, discount_pct: '',
                      discount_auto: true, inventory_id: null, tax_rate_id: null };
-const EMPTY_FORM = { quotation_id: '', project_id: '', client_id: '', due_date: '', notes: '', branch_id: '', currency: '', exchange_rate: '', discount_type: '', discount_value: '', deduct_stock: false, items: [{ ...EMPTY_ITEM }] };
+// The issue date in the operator's own calendar (not UTC): an invoice keyed in
+// late in the evening is dated the day the operator sees.
+const todayLocal = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+const EMPTY_FORM = { quotation_id: '', project_id: '', client_id: '', invoice_date: '', due_date: '', notes: '', branch_id: '', currency: '', exchange_rate: '', discount_type: '', discount_value: '', deduct_stock: false, items: [{ ...EMPTY_ITEM }] };
 import { ActionMenu } from './invoices/ActionMenu';
 import SearchSelect from '../components/SearchSelect.jsx';
 
@@ -258,7 +264,14 @@ export default function Invoices() {
   }
 
 
-  function openCreate() { setForm(EMPTY_FORM); setEditId(null); setFormModal(true); }
+  // The date the form opened with. Only a date the operator changed is sent,
+  // so saving an untouched form never re-dates anything.
+  const [openedDate, setOpenedDate] = useState('');
+  function openCreate() {
+    const today = todayLocal();
+    setForm({ ...EMPTY_FORM, invoice_date: today }); setOpenedDate(today);
+    setEditId(null); setFormModal(true);
+  }
 
 
   async function openEdit(inv) {
@@ -271,11 +284,13 @@ export default function Invoices() {
     try {
       const full = await getInvoice(inv.id);
       setEditVersion(full.version ?? null);
+      setOpenedDate(String(full.created_at || '').slice(0, 10));
       setAmountsLocked(!!full.amounts_locked);
       setForm({
         quotation_id: full.quotation_id || '',
         project_id:   full.project_id   || '',
         client_id:    full.client_id    || '',
+        invoice_date: String(full.created_at || '').slice(0, 10),
         due_date:     full.due_date     || '',
         notes:        full.notes        || '',
         branch_id:    full.branch_id    ?? '',
@@ -399,6 +414,7 @@ export default function Invoices() {
         })),
         version:      editVersion,
       };
+      if (form.invoice_date && form.invoice_date !== openedDate) payload.invoice_date = form.invoice_date;
       if (editId) { await updateInvoice(editId, payload); toast(t('invoices.invoiceUpdated')); }
       else        { await createInvoice(payload);          toast(t('invoices.invoiceCreated')); }
       setFormModal(false); reload();
@@ -784,6 +800,15 @@ export default function Invoices() {
                     onChange={v => setForm(f => ({ ...f, project_id: v }))}
                     placeholder={t('invoices.selectProjectOption')}
                     options={(projects || []).map(p => ({ value: p.id, label: p.name }))} />
+                </div>
+                <div className="form-group">
+                  <label className="form-label">{t('invoices.invoiceDateLabel')}</label>
+                  <input type="date" className="form-control" required value={form.invoice_date||''}
+                    max={todayLocal()} aria-label={t('invoices.invoiceDateLabel')}
+                    onChange={e => setForm(f => ({ ...f, invoice_date: e.target.value }))} />
+                  {editId && form.invoice_date && form.invoice_date !== openedDate && (
+                    <div style={{ fontSize: 11, color: 'var(--text-3)', marginTop: 3 }}>{t('invoices.invoiceDateMoves', { date: form.invoice_date })}</div>
+                  )}
                 </div>
                 <div className="form-group">
                   <label className="form-label">{t('invoices.dueDateLabel')}</label>

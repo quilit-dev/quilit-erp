@@ -745,6 +745,41 @@ def reverse_source(db: sqlite3.Connection, source_type: str, source_id: int,
     return reverse_entry(db, je["id"], **kw) if je else None
 
 
+def redate_source(db: sqlite3.Connection, source_type: str, source_id: int,
+                  new_date: str, *, reason: str,
+                  created_by: Optional[str] = None) -> Optional[int]:
+    """Move the live entry for a business event to another date.
+
+    A posted entry is never edited. The original is reversed ON ITS OWN DATE,
+    so the day it sat on nets to nothing, and an identical copy (same lines,
+    accounts, branch and source) is posted on `new_date`. Both stay in the
+    ledger, linked as reversal and original, so the move is visible to anyone
+    reading it.
+
+    The caller checks that both dates fall in open periods. Returns the new
+    entry's id, or None when there is nothing to move (no live entry, or it is
+    already on that date).
+    """
+    je = source_entry(db, source_type, source_id)
+    if not je:
+        return None
+    old_date = str(je["entry_date"])[:10]
+    if old_date == new_date[:10]:
+        return None
+    lines = db.execute(
+        "SELECT account_id, debit, credit, memo FROM journal_entry_lines "
+        "WHERE journal_entry_id=? ORDER BY line_no", (je["id"],)).fetchall()
+    reverse_entry(db, je["id"], entry_date=old_date,
+                  memo=f"{reason} — moved from {old_date} to {new_date[:10]}",
+                  created_by=created_by)
+    return post_entry(
+        db, entry_date=new_date[:10], memo=je["memo"],
+        lines=[{"account_id": ln["account_id"], "debit": ln["debit"],
+                "credit": ln["credit"], "memo": ln["memo"]} for ln in lines],
+        source_type=source_type, source_id=source_id,
+        created_by=created_by, branch_id=_col(je, "branch_id"))
+
+
 # ── Reports ────────────────────────────────────────────────────────────────
 def _signed_balance(acct_type: str, debit: float, credit: float) -> float:
     """Net balance in the account's natural sign (positive = normal side)."""

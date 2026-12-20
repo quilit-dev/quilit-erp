@@ -71,8 +71,14 @@ def _stock_lines(db, invoice_id):
         "AND COALESCE(quantity, 0) > 0 ORDER BY id", (invoice_id,)).fetchall()]
 
 
-def deduct(db, user, invoice_id: int, *, warehouse_id: Optional[int] = None) -> Dict:
-    """Take the invoice's stock lines off the shelf. Does not commit."""
+def deduct(db, user, invoice_id: int, *, warehouse_id: Optional[int] = None,
+           entry_date: Optional[str] = None) -> Dict:
+    """Take the invoice's stock lines off the shelf. Does not commit.
+
+    `entry_date` dates the cost-of-goods entry (an invoice raised with an
+    earlier date books its cost on that date). The stock movements themselves
+    keep the real time the goods left: their running quantities are a
+    sequence, and back-dating one would put it out of order."""
     inv = db.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
     if not inv:
         raise StockError("Invoice not found.")
@@ -140,7 +146,7 @@ def deduct(db, user, invoice_id: int, *, warehouse_id: Optional[int] = None) -> 
     cogs_total = money(cogs_total)
     if cogs_total > 0:
         accounting.post_entry(
-            db, entry_date=now[:10], memo=f"Invoice COGS — {number}",
+            db, entry_date=(entry_date or now)[:10], memo=f"Invoice COGS — {number}",
             lines=[{"code": accounting.code(db, "cogs"), "debit": cogs_total},
                    {"code": accounting.code(db, "inventory"), "credit": cogs_total}],
             source_type=SOURCE, source_id=invoice_id, created_by=user["id"],

@@ -2337,6 +2337,8 @@ const ar = {
     noteOptional: 'ملاحظة (اختياري)',
     notePlaceholder: 'مرجع، مذكرة…',
     dueDateLabel: 'تاريخ الاستحقاق',
+    invoiceDateLabel: 'تاريخ الفاتورة',
+    invoiceDateMoves: 'تغيير التاريخ ينقل هذه الفاتورة إلى {{date}} في القيود المحاسبية وفي كل التقارير. لا يمكن النقل إلى شهر مقفل أو منه.',
     clientLabel: 'العميل',
     projectLabel: 'المشروع',
     notesLabel: 'ملاحظات',

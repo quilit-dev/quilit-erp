@@ -130,6 +130,9 @@ class InvoiceCreate(BaseModel):
     # Take the lines that name a stock item out of stock, as the till does.
     # None on an edit means "leave it as it is"; see invoice_stock.py.
     deduct_stock:   Optional[bool]  = None
+    # The date the invoice was issued, YYYY-MM-DD. Omitted means today on a
+    # create and "leave it as it is" on an edit --- see _invoice_date().
+    invoice_date:   Optional[str]   = None
 
 class PaymentCreate(BaseModel):
     amount:           float                   # value tendered, expressed in `currency`
@@ -530,6 +533,76 @@ def get_invoice(
     return d
 
 # ── Create ────────────────────────────────────────────────────────────────
+def _invoice_date(value) -> Optional[str]:
+    """A requested issue date as YYYY-MM-DD, or None when none was given.
+
+    Refuses a date that is not a real calendar day, or one in the future. The
+    server keeps UTC and the business does not, so "today" is the latest
+    calendar day anywhere (UTC+14): an evening invoice in Beirut is dated the
+    day the operator sees, never refused as tomorrow."""
+    if value in (None, ""):
+        return None
+    text = str(value).strip()[:10]
+    try:
+        day = datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, "The invoice date must be a date (YYYY-MM-DD).")
+    if day.date() > (datetime.utcnow() + timedelta(hours=14)).date():
+        raise HTTPException(400, "The invoice date cannot be in the future.")
+    if day.year < 2000:
+        raise HTTPException(400, "The invoice date is not valid.")
+    return text
+
+
+def _check_redate(db, inv, new_date: str) -> None:
+    """Everything that must hold before an invoice's date moves. Raises 400.
+
+    The old date's period was already checked by the caller; the new one and
+    the dates of the entries that will be reversed are checked here."""
+    invoice_id = inv["id"]
+    if db.execute("SELECT 1 FROM pos_sales WHERE invoice_id=?", (invoice_id,)).fetchone():
+        raise HTTPException(400, "A till sale keeps the date it was rung up on; "
+                                 "its date cannot be changed.")
+    _check_period_locked(db, new_date)
+    for src in ("invoice", invoice_stock.SOURCE):
+        je = accounting.source_entry(db, src, invoice_id)
+        if je:
+            _check_period_locked(db, str(je["entry_date"])[:10])
+    # Money cannot arrive for an invoice before it exists, nor goods come back.
+    first_paid = db.execute(
+        "SELECT MIN(paid_at) AS d FROM invoice_payments WHERE invoice_id=?",
+        (invoice_id,)).fetchone()
+    if first_paid and first_paid["d"] and new_date > str(first_paid["d"])[:10]:
+        raise HTTPException(
+            400, f"A payment on this invoice was received on {str(first_paid['d'])[:10]}; "
+                 "the invoice date cannot be later than that.")
+    first_return = db.execute(
+        "SELECT MIN(return_date) AS d FROM sales_returns "
+        "WHERE invoice_id=? AND voided_at IS NULL",
+        (invoice_id,)).fetchone()
+    if first_return and first_return["d"] and new_date > str(first_return["d"])[:10]:
+        raise HTTPException(
+            400, f"A credit note on this invoice is dated {str(first_return['d'])[:10]}; "
+                 "the invoice date cannot be later than that.")
+
+
+def _redate_invoice(db, user, inv, new_date: str) -> None:
+    """Move the invoice and its ledger entries to `new_date`. Does not commit.
+
+    The receivable and the cost of goods move with it (reversed on their own
+    date, posted again on the new one). The exchange rate written on the
+    invoice is kept: it is the rate the deal was struck at, and changing it
+    would change what the customer owes. Stock movements keep the time the
+    goods really left."""
+    old = str(inv["created_at"])
+    db.execute("UPDATE invoices SET created_at=? WHERE id=?",
+               (new_date + old[10:], inv["id"]))
+    reason = f"Invoice {inv['invoice_number']} date changed"
+    for src in ("invoice", invoice_stock.SOURCE):
+        accounting.redate_source(db, src, inv["id"], new_date,
+                                 reason=reason, created_by=user["id"])
+
+
 def build_invoice(
     db, *, user,
     client_id=None,
@@ -548,6 +621,7 @@ def build_invoice(
     prices_in_base=False,
     discount_type=None,
     discount_value=None,
+    invoice_date=None,
 ):
     """Create one invoice and its item rows. The single correct way to raise an
     invoice from anywhere in the system.
@@ -590,6 +664,13 @@ def build_invoice(
         "SELECT 1 FROM service_jobs WHERE id=?", (service_job_id,)).fetchone():
         raise HTTPException(400, "Service job not found")
 
+    # An invoice may be raised with an earlier date (the paper one was written
+    # last week). Everything dated by the invoice follows it: the rate, the
+    # default due date, the receivable and the cost of goods.
+    issued = _invoice_date(invoice_date)
+    if issued:
+        _check_period_locked(db, issued)
+
     items = items or []
     # Promotions fill an empty line discount BEFORE pricing, so tax lands on the
     # discounted net exactly as it does for a hand-entered discount. The
@@ -610,7 +691,7 @@ def build_invoice(
             currency, client_name = row["preferred_currency"], row["name"]
     try:
         txn_currency, fx_rate = denomination.resolve(
-            db, currency, on_date=_today(), rate=exchange_rate)
+            db, currency, on_date=issued or _today(), rate=exchange_rate)
     except denomination.RateUnavailable as e:
         # Name the customer. Without it this reads as a system fault rather
         # than "this customer is set to a currency you have no rate for", and
@@ -672,11 +753,14 @@ def build_invoice(
         raise HTTPException(400, "Invoice amount must be positive")
 
     now = _now()
+    if issued and issued != now[:10]:
+        now = issued + now[10:]          # the chosen day, at the time it was keyed in
     if not due_date:
         terms_row = db.execute(
             "SELECT value FROM settings WHERE key='payment_terms_days'").fetchone()
         days = int(terms_row["value"]) if terms_row else 15
-        due_date = (datetime.utcnow() + timedelta(days=days)).strftime("%Y-%m-%d")
+        due_date = (datetime.strptime(now[:10], "%Y-%m-%d")
+                    + timedelta(days=days)).strftime("%Y-%m-%d")
 
     # Reserve the row first (placeholder number), then derive the real number
     # from its id - see the helper notes; this is what makes concurrent creates
@@ -772,7 +856,7 @@ def build_invoice(
         accounting.post_receivable(
             db, invoice_id,
             invoice_number=inv_no, amount=computed_amount,
-            entry_date=_now()[:10], created_by=user["id"], branch_id=branch_id,
+            entry_date=now[:10], created_by=user["id"], branch_id=branch_id,
         )
 
     return {
@@ -796,13 +880,15 @@ def create_invoice(
         branch_id=data.branch_id,
         currency=data.currency, exchange_rate=data.exchange_rate,
         discount_type=data.discount_type, discount_value=data.discount_value,
+        invoice_date=data.invoice_date,
     )
     # All or nothing: an invoice asked to take its goods and short of them is
     # not created at all, rather than created without the stock it promised.
     stock = None
     if data.deduct_stock and not res["pending_approval"]:
         try:
-            stock = invoice_stock.deduct(db, user, res["invoice_id"])
+            stock = invoice_stock.deduct(db, user, res["invoice_id"],
+                                         entry_date=_invoice_date(data.invoice_date))
         except invoice_stock.StockError as e:
             db.rollback()
             raise HTTPException(400, str(e))
@@ -847,6 +933,15 @@ def update_invoice(
             409,
             "This invoice was modified by another user. Please refresh and try again."
         )
+
+    # A new issue date is checked before anything is written; it is applied
+    # last, so it moves whatever entries the rest of the edit leaves live.
+    old_date = str(inv["created_at"])[:10]
+    new_date = _invoice_date(data.invoice_date)
+    if new_date == old_date:
+        new_date = None
+    if new_date:
+        _check_redate(db, inv, new_date)
 
     has_payments = _has_payments(db, invoice_id)
     stock_was = invoice_stock.is_deducted(inv)
@@ -969,6 +1064,15 @@ def update_invoice(
                 raise HTTPException(400, str(e))
         log_action(db, user, "update", "invoice", invoice_id,
                    inv["invoice_number"], {"amount": computed_amount})
+
+    if new_date:
+        try:
+            _redate_invoice(db, user, inv, new_date)
+        except ValueError as e:
+            db.rollback()
+            raise HTTPException(400, f"The invoice date could not be changed: {e}")
+        log_action(db, user, "update", "invoice", invoice_id, inv["invoice_number"],
+                   {"invoice_date": {"from": old_date, "to": new_date}})
 
     db.commit()
     return {"message": "Invoice updated"}
