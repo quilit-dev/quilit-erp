@@ -96,6 +96,12 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 # rate-limit a single global bucket and recording the wrong IP in audit logs
 # and user_sessions. (Per-account lockout is a recommended follow-up to harden
 # against X-Forwarded-For spoofing.)
+# --max-requests: each worker is replaced after ~2000 requests (the jitter keeps
+# them from all restarting at once). A long-lived Python process only grows,
+# and memory is what the host bills for; a worker finishes its in-flight
+# requests before it goes, and the others keep serving meanwhile. Nothing is
+# held in a worker that a restart could lose (lifespan only opens the pool).
 CMD exec gunicorn main:app -k uvicorn.workers.UvicornWorker \
-    -b 0.0.0.0:${PORT:-8000} -w ${WEB_CONCURRENCY:-3} --timeout 120 \
+    -b 0.0.0.0:${PORT:-8000} -w ${WEB_CONCURRENCY:-2} --timeout 120 \
+    --max-requests ${GUNICORN_MAX_REQUESTS:-2000} --max-requests-jitter 200 \
     --forwarded-allow-ips='*' --access-logfile -
