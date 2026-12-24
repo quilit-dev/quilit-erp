@@ -1555,24 +1555,41 @@ def delete_payment(
     ).fetchone()
     if not row:
         raise HTTPException(404, "Payment not found")
-    _check_period_locked(db, str(row["paid_at"])[:7] + "-01")
-    if row["method"] == returns.CREDIT_NOTE:
-        raise HTTPException(409, f"This is credit note {row['note'] or ''} applied to the "
-                                 "invoice. Void the credit note instead.")
-    if row["method"] == returns.CUSTOMER_CREDIT:
-        returns.restore_customer_credit(db, inv["client_id"], float(row["amount"]),
-                                        payment_id=payment_id, note=inv["invoice_number"],
-                                        user_id=user["id"])
-
-    # Reverse the ledger entry posted when this payment was recorded.
-    accounting.reverse_source(db, "invoice_payment", payment_id,
-                              memo=f"Reversal — deleted payment on {inv['invoice_number']}",
-                              created_by=user["id"])
-    db.execute("DELETE FROM invoice_payments WHERE id = ?", (payment_id,))
+    check_payment_removable(db, inv, row)
+    remove_payment(db, user, inv, row,
+                   memo=f"Reversal — deleted payment on {inv['invoice_number']}")
     log_action(db, user, "delete_payment", "invoice", invoice_id,
                inv["invoice_number"], {"amount": float(row["amount"])})
     db.commit()
     return {"message": "Payment deleted"}
+
+
+def check_payment_removable(db, inv, row) -> None:
+    """Raise if this payment row cannot be taken off its invoice. Writes nothing.
+
+    Kept apart from remove_payment so a caller removing several rows (voiding
+    a customer payment that reached many invoices) can check them all before
+    the first one is touched."""
+    if inv["voided_at"]:
+        raise HTTPException(400, f"Invoice {inv['invoice_number']} is voided; "
+                                 "its payments cannot be changed.")
+    _check_period_locked(db, str(row["paid_at"])[:7] + "-01")
+    if row["method"] == returns.CREDIT_NOTE:
+        raise HTTPException(409, f"This is credit note {row['note'] or ''} applied to the "
+                                 "invoice. Void the credit note instead.")
+
+
+def remove_payment(db, user, inv, row, *, memo: str) -> None:
+    """Take one payment row off its invoice and reverse its ledger entry.
+    Does not commit or write the audit log. Call check_payment_removable first."""
+    if row["method"] == returns.CUSTOMER_CREDIT:
+        returns.restore_customer_credit(db, inv["client_id"], float(row["amount"]),
+                                        payment_id=row["id"], note=inv["invoice_number"],
+                                        user_id=user["id"])
+    # Reverse the ledger entry posted when this payment was recorded.
+    accounting.reverse_source(db, "invoice_payment", row["id"],
+                              memo=memo, created_by=user["id"])
+    db.execute("DELETE FROM invoice_payments WHERE id = ?", (row["id"],))
 
 # ── Receipt voucher (سند قبض) ─────────────────────────────────────────────
 class PlanBody(BaseModel):

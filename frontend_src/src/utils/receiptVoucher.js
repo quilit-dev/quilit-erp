@@ -54,6 +54,11 @@ export const stack = (en, ar) =>
 
 export const RV_CSS = `
 .rv { padding: 0; }
+.rv-void {
+  border: 2px solid #b42318; color: #b42318; text-align: center;
+  padding: 2mm 3mm; margin-bottom: 5mm; font-weight: 700;
+}
+.rv-void .rv-void-why { display: block; font-weight: 400; font-size: 11px; margin-top: 1mm; }
 .rv-title { text-align: center; margin-bottom: 7mm; }
 .rv-title .rv-ar { display: block; font-size: 15px; font-weight: 700; }
 .rv-title .rv-en {
@@ -334,6 +339,8 @@ export function buildPaymentVoucherHTML(payment, settings, logoDataURL = null,
     <span class="rv-ar">سند قبض</span>
     <span class="rv-en">Receipt Voucher</span>
   </div>
+  ${payment.voided_at ? `<div class="rv-void">VOIDED — ملغى ${fmtDate(payment.voided_at)}
+    ${payment.void_reason ? `<span class="rv-void-why">${esc(payment.void_reason)}</span>` : ''}</div>` : ''}
 
   <div class="rv-head">
     <div class="rv-meta">

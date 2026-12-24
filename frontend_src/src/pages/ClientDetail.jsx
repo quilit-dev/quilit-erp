@@ -316,7 +316,11 @@ export default function ClientDetail() {
       )}
 
       {/* Invoices — paid_amount is now computed by backend via invoice_payments JOIN */}
-      {tab === 'payments' && <PaymentsTab clientId={id} />}
+      {tab === 'payments' && (
+        <PaymentsTab clientId={id}
+          onChanged={() => { setPlanKey(k => k + 1);
+                             getClient(id).then(setClient).catch(() => {}); }} />
+      )}
       {tab === 'statement' && <StatementTab clientId={id} />}
 
       {tab === 'invoices' && (

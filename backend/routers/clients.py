@@ -737,11 +737,17 @@ def issue_payment_voucher(
         "created_at": pay["created_at"],
         "allocated": [{k: a[k] for k in ("invoice_id", "invoice_number", "applied")}
                       for a in allocated],
+        # A voided payment keeps its receipt (the customer may hold it), and
+        # the receipt says it was voided.
+        "voided_at": pay["voided_at"],
+        "void_reason": pay["void_reason"],
     }
 
     if pay["voucher_number"]:
         return {**body, "number": pay["voucher_number"], "issued": False}
 
+    if pay["voided_at"]:
+        raise HTTPException(409, "This payment was voided; no receipt can be issued for it.")
     from utils import get_setting
     prefix = get_setting(db, "receipt_voucher_prefix") or "RV-"
     # Derived from the row's own id, as invoice and invoice-voucher numbers are:
@@ -755,6 +761,89 @@ def issue_payment_voucher(
                                     "invoices": len(allocated)})
     db.commit()
     return {**body, "number": number, "issued": True}
+
+
+class VoidPaymentBody(BaseModel):
+    reason: str
+
+    @validator("reason")
+    def _reason(cls, v):
+        v = (v or "").strip()
+        if not v:
+            raise ValueError("Give a reason for voiding the payment.")
+        return v[:500]
+
+
+@router.post("/payments/{payment_id}/void")
+def void_customer_payment(
+    payment_id: int,
+    data: VoidPaymentBody,
+    user=Depends(require_perm("invoices", "delete")),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    """Undo a payment taken against a customer, all of it.
+
+    One payment from the customer page lands on several invoices, oldest
+    first, as one row per invoice. Voiding takes every one of those rows off
+    its invoice with its ledger reversal --- the same steps as deleting a
+    single invoice payment --- and keeps the customer payment itself, marked
+    voided with who, when and why, so the history and a receipt already handed
+    over still say what happened.
+
+    All or nothing: every row is checked (voided invoice, locked month, credit
+    note, branch) before the first is touched.
+    """
+    from routers.invoices import check_payment_removable, remove_payment
+
+    pay = db.execute(
+        "SELECT p.*, c.name AS client_name FROM customer_payments p "
+        "LEFT JOIN clients c ON c.id = p.client_id WHERE p.id=?",
+        (payment_id,)).fetchone()
+    if not pay:
+        raise HTTPException(404, "Payment not found")
+    if pay["voided_at"]:
+        raise HTTPException(400, "This payment is already voided.")
+
+    rows = db.execute(
+        "SELECT ip.*, i.invoice_number, i.branch_id, i.voided_at AS inv_voided_at, "
+        "       i.client_id AS inv_client_id "
+        "FROM invoice_payments ip JOIN invoices i ON i.id = ip.invoice_id "
+        "WHERE ip.customer_payment_id=? ORDER BY ip.id", (payment_id,)).fetchall()
+
+    # A plan agreed when (or after) this money came in was sized on what was
+    # left owing then. Taking the money back would leave the account owing
+    # more than the plan schedules, with nothing to say so.
+    plan = installments.active_plan(db, pay["client_id"])
+    if plan and str(plan["created_at"]) >= str(pay["created_at"]):
+        raise HTTPException(
+            409, "A payment plan was agreed for this customer after this payment, "
+                 "based on what was still owed then. Cancel the plan first, void the "
+                 "payment, then agree the plan again.")
+
+    invs = []
+    for r in rows:
+        branch_access.assert_can_view_branch(user, db, r["branch_id"])
+        inv = {"id": r["invoice_id"], "invoice_number": r["invoice_number"],
+               "voided_at": r["inv_voided_at"], "client_id": r["inv_client_id"]}
+        check_payment_removable(db, inv, r)
+        invs.append((inv, r))
+
+    reason = data.reason
+    for inv, r in invs:
+        remove_payment(db, user, inv, r,
+                       memo=f"Reversal — voided customer payment #{payment_id} "
+                            f"on {inv['invoice_number']}: {reason}")
+    db.execute(
+        "UPDATE customer_payments SET voided_at=?, voided_by=?, void_reason=? "
+        "WHERE id=? AND voided_at IS NULL",
+        (_now(), user["id"], reason, payment_id))
+    log_action(db, user, "void_payment", "client", pay["client_id"], pay["client_name"],
+               {"payment_id": payment_id, "amount": money(pay["amount"]),
+                "invoices": [inv["invoice_number"] for inv, _ in invs],
+                "reason": reason})
+    db.commit()
+    return {"message": f"Payment of {money(pay['amount']):,.2f} voided",
+            "removed_from": [inv["invoice_number"] for inv, _ in invs]}
 
 
 @router.post("/{client_id}/payments")

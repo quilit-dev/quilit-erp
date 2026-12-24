@@ -178,6 +178,9 @@ export const issueReceiptVoucher = (id) => api.post(`/api/invoices/${id}/receipt
 // invoice the money reached. Also allocates once and reprints the same.
 export const listCustomerPayments = (id) => api.get(`/api/clients/${id}/payments`);
 export const issuePaymentVoucher  = (id) => api.post(`/api/clients/payments/${id}/voucher`);
+// Undo a customer payment whole: every slice comes off its invoice with its
+// ledger reversal, and the payment is kept, marked voided, with the reason.
+export const voidCustomerPayment  = (id, reason) => api.post(`/api/clients/payments/${id}/void`, { reason });
 export const unvoidInvoice     = (id)         => api.patch(`/api/invoices/${id}/unvoid`);
 // Payment plans. The schedule is stored; which instalments are SETTLED is
 // derived from the invoice's payments on every read, so it can never disagree

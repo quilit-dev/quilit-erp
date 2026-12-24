@@ -4642,6 +4642,17 @@ def _run_migrations(conn, c):
     add_col("187c_employee_rota_anchor", "hr_employees", "saturday_rota_anchor",
             "ALTER TABLE hr_employees ADD COLUMN saturday_rota_anchor TEXT")
 
+    # ── 197: a customer payment can be voided ────────────────────────────
+    # Voiding takes every slice of it off the invoices it reached (each with
+    # its ledger reversal) and keeps the record, marked, so the history and
+    # any receipt already handed over still say what happened.
+    add_col("197a_customer_payments_voided_at", "customer_payments", "voided_at",
+            "ALTER TABLE customer_payments ADD COLUMN voided_at TEXT")
+    add_col("197b_customer_payments_voided_by", "customer_payments", "voided_by",
+            "ALTER TABLE customer_payments ADD COLUMN voided_by INTEGER")
+    add_col("197c_customer_payments_void_reason", "customer_payments", "void_reason",
+            "ALTER TABLE customer_payments ADD COLUMN void_reason TEXT")
+
     # ── 196: an invoice that takes its goods out of stock ────────────────
     # Off by default: an ordinary invoice bills, and stock is moved by the
     # till, deliveries or adjustments. When an invoice is set to take its
@@ -6293,6 +6304,10 @@ def _ensure_pg_post_baseline(raw):
                     "saturday_rota TEXT")
         cur.execute("ALTER TABLE hr_employees ADD COLUMN IF NOT EXISTS "
                     "saturday_rota_anchor TEXT")
+        # 197: a customer payment can be voided (see the SQLite chain).
+        cur.execute("ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS voided_at TEXT")
+        cur.execute("ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS voided_by INTEGER")
+        cur.execute("ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS void_reason TEXT")
         # 196: an invoice that takes its goods out of stock.
         cur.execute("ALTER TABLE invoices ADD COLUMN IF NOT EXISTS stock_deducted_at TEXT")
         cur.execute("ALTER TABLE invoices ADD COLUMN IF NOT EXISTS stock_warehouse_id INTEGER")
